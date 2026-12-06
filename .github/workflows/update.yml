@@ -1,44 +1,44 @@
 name: Update Shadowrocket Config
-
 on:
   schedule:
-    # Каждый день в 06:00 UTC (09:00 MSK) — roscomvpn обновляется ночью
-    - cron: "0 6 * * *"
+    - cron: '0 6 * * *'
   workflow_dispatch:
-    # Ручной запуск через кнопку "Run workflow" на GitHub
-
+  push:
+    branches: [main]
+  pull_request:
 permissions:
-  contents: write
-
+  contents: read
+concurrency:
+  group: shadowrocket-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  update:
+  test:
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install requests
-
-      - name: Run converter
-        env:
-          # Автоматически передаём owner/repo текущего репозитория
-          GITHUB_REPO: ${{ github.repository }}
-        run: python scripts/generate.py
-
-      - name: Commit and push if changed
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 scripts/generate.py --check
+  update:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - run: python3 scripts/generate.py --refresh
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 scripts/generate.py --check
+      - name: Publish complete validated update
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add lists/ roscomvpn.conf
-          # Коммитим только если что-то изменилось
-          git diff --staged --quiet || git commit -m "chore: auto-update from roscomvpn-routing [$(date -u '+%Y-%m-%d')]"
-          git push
+          git add sources/ lists/category-ru.list roscomvpn.conf
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: update validated Russian domain snapshot'
+          git push origin HEAD:main
