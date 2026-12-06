@@ -1,345 +1,166 @@
 #!/usr/bin/env python3
-"""
-Конвертер roscomvpn-routing → Shadowrocket .list + .conf.
-Источник правил: https://github.com/hydraponique/roscomvpn-routing
-
-Архитектура:
-- lists/*.list генерируются из внешних источников;
-- custom/*.list — ручные пользовательские списки;
-- custom/tiktok.list подключается отдельным RULE-SET выше DIRECT/GEOIP;
-- custom/direct.list подключается отдельным RULE-SET в DIRECT-секции;
-- домены из custom/*.list не разворачиваются внутрь roscomvpn.conf.
-"""
-
-import os
+"""Fail-closed, deterministic Shadowrocket builder; Python standard library only."""
+import argparse
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
 import re
-import base64
-import requests
-from datetime import datetime, timezone
+import time
+import urllib.request
 
-GEOSITE_API = "https://api.github.com/repos/hydraponique/roscomvpn-geosite/contents/data/{}"
-GEOIP_TEXT = "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/text/{}"
+ROOT = Path(__file__).resolve().parents[1]
+REPO = 'alarmbocker-coder/roscomvpn-shadowrocket'
+UPSTREAM = 'hydraponique/roscomvpn-geosite'
+# Deliberately exclude global IP checkers and shared international platforms/banks.
+EXCLUDE = frozenset('ipify.org checkip.amazonaws.com ifconfig.me api.sypexgeo.net ipapi.is iplocate.io ip.sb showip.net tilda.cc mizuhogroup.com ubs.com'.split())
+TLDS = 'ru su xn--p1ai xn--p1acf xn--80adxhks xn--d1acj3b moscow'.split()
+LOCAL_DOMAINS = 'localhost local lan localdomain home.arpa internal'.split()
+LOCAL_NETS = '10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 255.255.255.255/32 ::1/128 fc00::/7 fe80::/10 ff00::/8'.split()
+SERVICES = '''yandex.com yandex.net yandex-team.ru yastatic.net yadi.sk go.yandex
+vk.com vk.me vkuseraudio.net vkuserphoto.ru userapi.com vk-cdn.net vk-portal.net
+mycdn.me mail.ru imgsmail.ru 2gis.com avito.com avito.st
+ivi.tv author.today championat.com tank-online.com sberbank.com sberdevices.ru
+yandex-bank.net yandexcloud.net yastat.net yandex.cloud turbopages.org
+vkuseraudio.com vkuservideo.com vkuservideo.net vkuserlive.net vkuser.net vk.cc
+vk-cdn.me vk-apps.com vkmessenger.com vkmessenger.app vkgo.app
+emias.info 1cfresh.com 1internet.tv 5post.market bronevik.com chizhik.club
+edadeal.io gazprombank.tech moex.com netmonet.co okko.tv okko.sport
+ozonusercontent.com tbank-online.com tochka.com whoosh.bike timeweb.com
+lenta.com fix-price.com tamtam.chat trbcdn.net x5static.net youla.io
+'''.split()
 
-ROOT_DIR = os.path.join(os.path.dirname(__file__), "..")
-OUTPUT_DIR = os.path.join(ROOT_DIR, "lists")
-CONF_PATH = os.path.join(ROOT_DIR, "roscomvpn.conf")
+def get(url):
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': 'roscomvpn-shadowrocket-builder'})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = response.read(2_000_001)
+            if not data or len(data) > 2_000_000:
+                raise ValueError('empty or oversized source')
+            return data.decode('utf-8', errors='strict')
+        except (OSError, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
 
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "forg-lib-lov/roscomvpn-shadowrocket")
-RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/lists"
-CUSTOM_RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/custom"
-CONF_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/roscomvpn.conf"
+def domain(value):
+    value = value.encode('idna').decode('ascii').lower()
+    if len(value) > 253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', p) for p in value.split('.')):
+        raise ValueError(f'invalid domain: {value!r}')
+    return value
 
-# Формат: (source_name, type, action, output_filename)
-# Порядок важен: REJECT → PROXY → CUSTOM PROXY → CUSTOM DIRECT → DIRECT.
-DOMAIN_RULES = [
-    ("win-spy", "geosite", "REJECT", "win-spy.list"),
-    ("category-ads", "geosite", "REJECT", "category-ads.list"),
-
-    ("twitch-ads", "geosite", "PROXY", "twitch-ads.list"),
-    ("youtube", "geosite", "PROXY", "youtube.list"),
-    ("telegram", "geosite", "PROXY", "telegram.list"),
-    ("github", "geosite", "PROXY", "github.list"),
-
-    ("private", "geosite", "DIRECT", "private-domains.list"),
-    ("torrent", "geosite", "DIRECT", "torrent-domains.list"),
-    ("epicgames", "geosite", "DIRECT", "epicgames.list"),
-    ("origin", "geosite", "DIRECT", "origin.list"),
-    ("riot", "geosite", "DIRECT", "riot.list"),
-    ("escapefromtarkov", "geosite", "DIRECT", "escapefromtarkov.list"),
-    ("steam", "geosite", "DIRECT", "steam.list"),
-    ("faceit", "geosite", "DIRECT", "faceit.list"),
-    ("twitch", "geosite", "DIRECT", "twitch.list"),
-    ("microsoft", "geosite", "DIRECT", "microsoft.list"),
-    ("apple", "geosite", "DIRECT", "apple.list"),
-    ("google-play", "geosite", "DIRECT", "google-play.list"),
-    ("pinterest", "geosite", "DIRECT", "pinterest.list"),
-    ("whitelist", "geosite", "DIRECT", "whitelist-domains.list"),
-    ("category-ru", "geosite", "DIRECT", "category-ru.list"),
-]
-
-# Пользовательские списки. Они не генерируются и не разворачиваются внутрь конфига.
-# Формат: (output_filename, action)
-CUSTOM_RULE_SETS = [
-    ("tiktok.list", "PROXY"),
-    ("direct.list", "DIRECT"),
-]
-
-# Формат: (source_name, type, action, output_filename, no_resolve)
-IP_RULES = [
-    ("private", "geoip", "DIRECT", "private-ips.list", True),
-    ("whitelist", "geoip", "DIRECT", "whitelist-ips.list", True),
-    ("direct", "geoip", "DIRECT", "direct-ips.list", False),
-]
-
-# Формат: (url, action, output_filename)
-PLAIN_URL_RULES = [
-    (
-        "https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/main/whitelist.txt",
-        "DIRECT",
-        "hxehex-whitelist.list",
-    ),
-]
-
-
-def fetch_plain_domains(url: str) -> list[str]:
-    r = requests.get(url, timeout=30)
-    if r.status_code != 200:
-        print(f"  WARN: {url} → HTTP {r.status_code}")
-        return []
-
-    lines = []
-    for raw in r.text.splitlines():
-        domain = raw.strip()
-        if not domain or domain.startswith("#"):
+def parse(text):
+    """Strict subset: never silently discard unknown syntax, regex or includes."""
+    result = set()
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
             continue
-        if re.match(r"^[a-zA-Z0-9\-\.]+\.[a-zA-Z]{2,}$", domain):
-            lines.append(f"DOMAIN-SUFFIX,{domain}")
+        kind, sep, value = line.partition(':')
+        if not sep:
+            kind, value = 'domain', line
+        if kind not in ('domain', 'full'):
+            raise ValueError(f'unsupported upstream syntax: {line}')
+        result.add(('DOMAIN' if kind == 'full' else 'DOMAIN-SUFFIX', domain(value)))
+    if len(result) < 30:
+        raise ValueError('category-ru is empty or unexpectedly small')
+    if len(result) > 10000:
+        raise ValueError('category-ru unexpectedly large')
+    if ('DOMAIN-SUFFIX', 'sber.world') not in result:
+        raise ValueError('missing category-ru sentinel')
+    return sorted(result)
 
-    return lines
+def refresh(root=ROOT, fetch=get):
+    sha = json.loads(fetch(f'https://api.github.com/repos/{UPSTREAM}/commits/master'))['sha']
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        raise ValueError('invalid upstream commit')
+    url = f'https://raw.githubusercontent.com/{UPSTREAM}/{sha}/data/category-ru'
+    text = fetch(url)
+    rules = parse(text)
+    old = root / 'sources/category-ru.txt'
+    if old.exists():
+        old_rules = parse(old.read_text())
+        if len(rules) < len(old_rules) * .8 or len(rules) > len(old_rules) * 2:
+            raise ValueError('suspicious category size change; manual review required')
+        if rules == old_rules:
+            return {}
+    return {'sources/category-ru.txt': text,
+            'sources/lock.json': json.dumps({'url': url, 'sha256': hashlib.sha256(text.encode()).hexdigest()}, indent=2) + '\n'}
 
-
-def fetch_geosite(category: str) -> list[str]:
-    url = GEOSITE_API.format(category)
-    r = requests.get(url, timeout=30)
-    if r.status_code != 200:
-        print(f"  WARN: {category} → HTTP {r.status_code}")
-        return []
-
-    content = base64.b64decode(r.json()["content"]).decode("utf-8", errors="replace")
-    lines = []
-    for raw in content.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith("@"):
-            continue
-        if line.startswith("include:"):
-            lines.extend(fetch_geosite(line[8:].strip().lower()))
-        elif line.startswith("full:"):
-            lines.append(f"DOMAIN,{line[5:].strip()}")
-        elif line.startswith("domain:"):
-            lines.append(f"DOMAIN-SUFFIX,{line[7:].strip()}")
-        elif line.startswith("keyword:"):
-            lines.append(f"DOMAIN-KEYWORD,{line[8:].strip()}")
-        elif line.startswith("regexp:"):
-            pass
-        elif re.match(r"^[a-zA-Z0-9]([a-zA-Z0-9\-\.]+)\.[a-zA-Z]{2,}$", line):
-            lines.append(f"DOMAIN-SUFFIX,{line}")
-
-    return lines
-
-
-def fetch_geoip(name: str, no_resolve: bool = True) -> list[str]:
-    url = GEOIP_TEXT.format(f"{name}.txt")
-    r = requests.get(url, timeout=60)
-    if r.status_code != 200:
-        print(f"  WARN: geoip/{name} → HTTP {r.status_code}")
-        return []
-
-    suffix = ",no-resolve" if no_resolve else ""
-    lines = []
-    for raw in r.text.splitlines():
-        cidr = raw.strip()
-        if not cidr or cidr.startswith("#"):
-            continue
-        if re.match(r"^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$", cidr):
-            lines.append(f"IP-CIDR,{cidr}{suffix}")
-        elif re.match(r"^[0-9a-fA-F:]+/\d{1,3}$", cidr):
-            lines.append(f"IP-CIDR6,{cidr}{suffix}")
-
-    return lines
-
-
-def write_list(filename: str, entries: list[str], source: str):
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    header = [
-        f"# NAME: {filename}",
-        f"# SOURCE: {source}",
-        f"# UPDATED: {now}",
-        f"# TOTAL: {len(entries)}",
-        "",
-    ]
-    path = os.path.join(OUTPUT_DIR, filename)
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(header + entries) + "\n")
-    print(f"  ✓ lists/{filename}  ({len(entries)} rules)")
-
-
-def append_custom_rule_sets(rule_lines: list[str], action: str):
-    custom_rules = [r for r in CUSTOM_RULE_SETS if r[1] == action]
-    if not custom_rules:
-        return
-
-    rule_lines.append("")
-    rule_lines.append(f"# ═══ CUSTOM {action} RULE-SETS ═════════════════════════")
-    for custom_outfile, custom_action in custom_rules:
-        url = f"{CUSTOM_RAW_BASE}/{custom_outfile}"
-        rule_lines.append(f"RULE-SET,{url},{custom_action}")
-    rule_lines.append("")
-
-
-def build_conf(domain_rules, ip_rules):
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-
-    private_ip = next((r for r in ip_rules if r[3] == "private-ips.list"), None)
-    other_ip_rules = [r for r in ip_rules if r[3] != "private-ips.list"]
-
-    general = f"""# roscomvpn-shadowrocket — auto-generated {now}
-# Source: https://github.com/hydraponique/roscomvpn-routing
-# Repo:   https://github.com/{GITHUB_REPO}
-
+def build(text):
+    category = [(kind, name) for kind, name in parse(text) if not any(name == x or name.endswith('.' + x) for x in EXCLUDE)]
+    domains = sorted(set(category + [('DOMAIN-SUFFIX', domain(x)) for x in TLDS + SERVICES + ['inappstory.ru', 'gpnbonus.ru']]))
+    # Collapse suffixes only when a parent suffix already covers them.
+    suffixes = {name for kind, name in domains if kind == 'DOMAIN-SUFFIX'}
+    domains = [(kind, name) for kind, name in domains if not any('.'.join(name.split('.')[i:]) in suffixes for i in range(1, len(name.split('.'))))]
+    local = [f'DOMAIN-SUFFIX,{x},DIRECT' for x in LOCAL_DOMAINS]
+    for cidr in LOCAL_NETS:
+        net = ipaddress.ip_network(cidr)
+        local.append(f'IP-CIDR{"6" if net.version == 6 else ""},{net},DIRECT,no-resolve')
+    rules = local + [f'{kind},{name},DIRECT' for kind, name in domains] + ['GEOIP,RU,DIRECT', 'FINAL,PROXY']
+    conf = f'''# Generated by scripts/generate.py. Do not edit; see README.md.
 [General]
-bypass-system = true
-ipv6 = false
+bypass-system = false
+ipv6 = true
 prefer-ipv6 = false
 private-ip-answer = true
-dns-direct-system = false
-dns-fallback-system = true
-dns-direct-fallback-proxy = true
-
-# Яндекс DNS для прямого трафика
-# Google DNS для проксированного трафика
-dns-server = https://77.88.8.8/dns-query, https://8.8.8.8/dns-query
-fallback-dns-server = system
+# DIRECT domains use network DNS, including local names; proxy/GeoIP lookups use DoH through PROXY.
+dns-direct-system = true
+dns-direct-fallback-proxy = false
+dns-fallback-system = false
+dns-server = https://1.1.1.1/dns-query#proxy
+fallback-dns-server = https://8.8.8.8/dns-query#proxy
+# Bootstrap of the selected proxy hostname must not depend on that proxy.
+proxy-dns-server = system
 hijack-dns = :53
-
-skip-proxy = 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local,captive.apple.com
-tun-excluded-routes = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.0.2.0/24,192.88.99.0/24,192.168.0.0/16,198.51.100.0/24,203.0.113.0/24,224.0.0.0/4,255.255.255.255/32,239.255.255.250/32
-tun-included-routes =
-
-always-real-ip = time.*.com,ntp.*.com,*.cloudflareclient.com,*.apple.com
-icmp-auto-reply = false
-always-reject-url-rewrite = false
 udp-policy-not-supported-behaviour = REJECT
+update-url = https://raw.githubusercontent.com/{REPO}/main/roscomvpn.conf
 
-# Shadowrocket будет проверять обновления по этому URL
-update-url = {CONF_URL}
-"""
+[Rule]
+''' + '\n'.join(rules) + '\n'
+    validate(conf)
+    return {'roscomvpn.conf': conf, 'lists/category-ru.list': '# Filtered category-ru; inactive compatibility file. See README.\n' + '\n'.join(f'{kind},{name}' for kind, name in category) + '\n'}
 
-    rule_lines = ["", "[Rule]"]
+def validate(conf):
+    rules = conf.split('[Rule]\n', 1)[1].splitlines()
+    if rules[-1] != 'FINAL,PROXY' or sum(x.startswith('FINAL,') for x in rules) != 1:
+        raise ValueError('FINAL must be unique and last')
+    if len(rules) != len(set(rules)):
+        raise ValueError('duplicate rules')
+    for line in rules:
+        parts = line.split(',')
+        kind = parts[0]
+        if kind in ('DOMAIN', 'DOMAIN-SUFFIX'):
+            if len(parts) != 3 or parts[-1] != 'DIRECT' or domain(parts[1]) != parts[1]:
+                raise ValueError(line)
+        elif kind in ('IP-CIDR', 'IP-CIDR6'):
+            net = ipaddress.ip_network(parts[1])
+            if len(parts) != 4 or parts[2:] != ['DIRECT', 'no-resolve'] or net.version != (6 if kind == 'IP-CIDR6' else 4):
+                raise ValueError(line)
+        elif line not in ('GEOIP,RU,DIRECT', 'FINAL,PROXY'):
+            raise ValueError(line)
 
-    if private_ip:
-        _, _, _, outfile, _ = private_ip
-        url = f"{RAW_BASE}/{outfile}"
-        rule_lines.append("# ── Локальная сеть ──")
-        rule_lines.append(f"RULE-SET,{url},DIRECT,no-resolve")
-        rule_lines.append("")
+def generate(root=ROOT, online=False, check=False, fetch=get):
+    pending = refresh(root, fetch) if online else {}
+    text = pending.get('sources/category-ru.txt', (root / 'sources/category-ru.txt').read_text() if (root / 'sources/category-ru.txt').exists() else '')
+    lock = json.loads(pending.get('sources/lock.json', (root / 'sources/lock.json').read_text() if (root / 'sources/lock.json').exists() else '{}'))
+    if hashlib.sha256(text.encode()).hexdigest() != lock.get('sha256'):
+        raise ValueError('snapshot checksum mismatch')
+    pending.update(build(text))
+    # All downloads, integrity checks and builds succeed before any file is touched.
+    for name, content in pending.items():
+        path = root / name
+        if not path.exists() or path.read_text() != content:
+            if check:
+                raise ValueError(f'stale generated file: {name}')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            print(f'Updated {name}')
 
-    processed_actions = []
-    custom_proxy_inserted = False
-    custom_direct_inserted = False
-    all_rules = domain_rules + other_ip_rules
-
-    for name, rtype, act, outfile, *flags in all_rules:
-        no_resolve = flags[0] if flags else False
-
-        if act == "DIRECT" and not custom_proxy_inserted:
-            append_custom_rule_sets(rule_lines, "PROXY")
-            custom_proxy_inserted = True
-
-        if act == "DIRECT" and not custom_direct_inserted:
-            append_custom_rule_sets(rule_lines, "DIRECT")
-            custom_direct_inserted = True
-
-        headers = {
-            "REJECT": "# ═══ BLOCK ═══════════════════════════════════════════",
-            "PROXY": "# ═══ PROXY (через VPN) ══════════════════════════════",
-            "DIRECT": "# ═══ DIRECT (напрямую) ══════════════════════════════",
-        }
-        if act not in processed_actions:
-            rule_lines.append(headers.get(act, f"# ═══ {act} ═══"))
-            processed_actions.append(act)
-
-        url = f"{RAW_BASE}/{outfile}"
-        if no_resolve:
-            rule_lines.append(f"RULE-SET,{url},{act},no-resolve")
-        else:
-            rule_lines.append(f"RULE-SET,{url},{act}")
-
-    if not custom_proxy_inserted:
-        append_custom_rule_sets(rule_lines, "PROXY")
-    if not custom_direct_inserted:
-        append_custom_rule_sets(rule_lines, "DIRECT")
-
-    if PLAIN_URL_RULES:
-        rule_lines.append("")
-        rule_lines.append("# ── Дополнительные DIRECT-домены ──")
-        for _, _, outfile in PLAIN_URL_RULES:
-            list_url = f"{RAW_BASE}/{outfile}"
-            rule_lines.append(f"RULE-SET,{list_url},DIRECT")
-
-    rule_lines.append("")
-    rule_lines.append("# ── GEOIP: страховка для РФ/BY доменов вне category-ru ──")
-    rule_lines.append("GEOIP,RU,DIRECT")
-    rule_lines.append("GEOIP,BY,DIRECT")
-    rule_lines.append("")
-    rule_lines.append("FINAL,PROXY")
-    rule_lines.append("")
-
-    result_lines = []
-    prev_empty = False
-    for line in rule_lines:
-        if line == "":
-            if not prev_empty:
-                result_lines.append(line)
-            prev_empty = True
-        else:
-            result_lines.append(line)
-            prev_empty = False
-
-    return general + "\n".join(result_lines)
-
-
-def main():
-    print("=== Генерация Shadowrocket конфига из roscomvpn-routing ===\n")
-
-    print("── Domain lists (geosite) ─────────────────────────────")
-    for name, rtype, action, outfile in DOMAIN_RULES:
-        if rtype != "geosite":
-            continue
-        print(f"  Fetching geosite/{name}...")
-        entries = fetch_geosite(name)
-        if not entries:
-            print(f"  SKIP: {name} (empty)")
-            continue
-        write_list(
-            outfile,
-            entries,
-            f"https://github.com/hydraponique/roscomvpn-geosite/blob/master/data/{name}",
-        )
-
-    print("\n── IP lists (geoip) ───────────────────────────────────")
-    for name, rtype, action, outfile, no_resolve in IP_RULES:
-        if rtype != "geoip":
-            continue
-        print(f"  Fetching geoip/{name}.txt (no-resolve={no_resolve})...")
-        entries = fetch_geoip(name, no_resolve=no_resolve)
-        if not entries:
-            print(f"  SKIP: {name} (empty)")
-            continue
-        write_list(
-            outfile,
-            entries,
-            f"https://github.com/hydraponique/roscomvpn-geoip/blob/master/release/text/{name}.txt",
-        )
-
-    if PLAIN_URL_RULES:
-        print("\n── Plain-URL domain lists ─────────────────────────────")
-        for src_url, _, outfile in PLAIN_URL_RULES:
-            print(f"  Fetching {src_url}...")
-            entries = fetch_plain_domains(src_url)
-            if not entries:
-                print(f"  SKIP: {outfile} (empty)")
-                continue
-            write_list(outfile, entries, src_url)
-
-    print("\n── Генерация roscomvpn.conf ───────────────────────────")
-    conf_content = build_conf(DOMAIN_RULES, IP_RULES)
-    with open(CONF_PATH, "w", encoding="utf-8") as f:
-        f.write(conf_content)
-    print("  ✓ roscomvpn.conf")
-
-    print("\n=== Готово! ===")
-
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--refresh', action='store_true', help='fetch required sources at an immutable commit')
+    parser.add_argument('--check', action='store_true', help='offline reproducibility check; write nothing')
+    args = parser.parse_args()
+    generate(online=args.refresh, check=args.check)
