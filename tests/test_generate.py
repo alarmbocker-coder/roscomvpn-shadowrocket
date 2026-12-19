@@ -36,6 +36,43 @@ class BuilderTests(unittest.TestCase):
         for host in ['apple.com','store.steampowered.com','microsoft.com','tiktok.com','github.com','ifconfig.me','api.ipify.org','ubs.com','windsurf.com','example.by','example.xn--90ais','example.xn--80asehdb','example.xn--80aswg','example.xn--c1avg','fake.ru.example.com']:
             with self.subTest(host=host): self.assertEqual(self.route(host, '8.8.8.8', 'US'), 'PROXY')
 
+    def test_priorities_even_on_russian_networks(self):
+        for host in ['youtube.ru', 'rr1.googlevideo.com', 't.me', 'chatgpt.com',
+                     'files.oaiusercontent.com', 'api.openai.com', 'raw.githubusercontent.com',
+                     'github.com', 'discord.gg', 'api.ipify.org', 'gemini.google.com']:
+            with self.subTest(host=host):
+                self.assertEqual(self.route(host, country='RU'), 'PROXY')
+        for address in ['149.154.167.51', '2001:b28:f23d::1']:
+            self.assertEqual(self.route(address=address, country='RU'), 'PROXY')
+        for host in ['school.lan', 'music.yandex.ru', 'storage.mds.yandex.net',
+                     'lkfl2.nalog.ru', 'push.apple.com', 'updates.cdn-apple.com',
+                     'alfa-bank.com', 'vk.team', 'notyoutube.ru']:
+            with self.subTest(host=host):
+                self.assertEqual(self.route(host, country='US'), 'DIRECT')
+        self.assertEqual(self.route('push.apple.com.example.org'), 'PROXY')
+
+    def test_conflicts_and_shadowing(self):
+        for rule in ['DOMAIN-SUFFIX,ru,DIRECT', 'DOMAIN-SUFFIX,t.me,DIRECT',
+                     'GEOIP,RU,DIRECT', 'IP-CIDR,10.0.0.0/8,DIRECT']:
+            with self.assertRaises(ValueError):
+                g.validate(self.conf.replace('[Rule]\n', '[Rule]\n' + rule + '\n'))
+
+    def test_upstream_cannot_override_priority(self):
+        for host in ['com', 'net', '127.0.0.1']:
+            with self.assertRaises(ValueError):
+                g.build(self.text + '\ndomain:' + host)
+        updated = g.build(self.text + '\ndomain:github.com\nfull:api.openai.com')
+        self.assertEqual(updated['roscomvpn.conf'], self.conf)
+
+    def test_same_size_replacement_fails(self):
+        changed = '\n'.join('domain:sber.world' if n == 'sber.world' else f'domain:changed{i}.ru'
+                            for i, (_, n) in enumerate(g.parse(self.text)))
+        self.assertEqual(len(g.parse(changed)), len(g.parse(self.text)))
+        def fetch(url):
+            return json.dumps({'sha':'c'*40}) if 'api.github.com' in url else changed
+        with self.assertRaisesRegex(ValueError, 'changed domains'):
+            g.refresh(fetch=fetch)
+
     def test_geoip_ru_only(self):
         self.assertEqual(self.route('unknown.example', country='RU'), 'DIRECT')
         self.assertEqual(self.route('unknown.example', country='BY'), 'PROXY')
@@ -55,7 +92,10 @@ class BuilderTests(unittest.TestCase):
     def test_minimal_self_contained(self):
         for forbidden in ['RULE-SET,', 'DST-PORT,', 'PROCESS-NAME,', '[MITM]', '[Script]', '[Proxy]', 'GEOIP,BY']:
             self.assertNotIn(forbidden, self.conf)
-        self.assertLess(len(self.rules), 160)
+        self.assertLess(sum(',DIRECT' in r for r in self.rules), 160)
+        self.assertLess(len(self.rules), 600)
+        self.assertEqual(self.conf.count('update-url = '), 1)
+        self.assertIn(f'update-url = https://raw.githubusercontent.com/{g.REPO}/main/roscomvpn.conf', self.conf)
         self.assertIn('ipv6 = true', self.conf)
         self.assertIn('dns-direct-fallback-proxy = false', self.conf)
         self.assertIn('udp-policy-not-supported-behaviour = REJECT', self.conf)
